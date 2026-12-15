@@ -36,7 +36,8 @@ write_ps_stub() {
 #!/bin/sh
 case "\$*" in
     *uid=*)
-        pid=\${*##*-p }
+        pid="\$*"
+        pid=\${pid##*-p }
         pid=\${pid%% *}
         case "\$pid" in
             222)   printf '%s\n' "$1" ;;
