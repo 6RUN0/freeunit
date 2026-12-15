@@ -327,11 +327,11 @@ php_targets=""
 for v in $PHP_VERSIONS; do
     php_targets+=" unit-php${v//./}"
 done
-if $MODULES_ONLY; then
-    BUILD_TARGETS="${php_targets# } unit-python313"
-else
-    BUILD_TARGETS="unit${php_targets} unit-python313"
+native_targets="unit-python313"
+if ! $MODULES_ONLY; then
+    native_targets="unit $native_targets"
 fi
+BUILD_TARGETS="${native_targets}${php_targets}"
 
 info "============================================================"
 info "FreeUnit local .deb build"
@@ -356,7 +356,7 @@ info "============================================================"
 # one file prevents the local smoke paths from drifting apart; the CI workflow
 # sources it directly from the checked-out tree.
 
-# Build script. Consumes env: TARGETS, CLEAN, MODULES_ONLY, SURY, NEED_PHP.
+# Build script. Consumes env: NATIVE_TARGETS, PHP_TARGETS, CLEAN, MODULES_ONLY, SURY, NEED_PHP.
 read -r -d '' BUILD_SCRIPT <<'EOS' || true
 set -eux
 export DEBIAN_FRONTEND=noninteractive
@@ -393,15 +393,6 @@ apt_retry apt-get update
 # are also needed for the otel Rust crate fetch over https. curl must not depend
 # on sury being enabled (sury-off skips its setup), so install it here.
 apt_retry apt-get install -y --no-install-recommends ca-certificates curl
-# Enable sury only when the requested PHP runtimes are missing from base apt.
-# NEED_PHP is always passed by the host; the fallback matches the PHP_PKGS one.
-setup_sury_if_needed "${NEED_PHP:-8.4}"
-# PHP dev/runtime packages for exactly the requested versions, so a narrowed set
-# (sury off) never asks apt for an unavailable php line.
-PHP_PKGS=""
-for v in ${NEED_PHP:-8.4}; do
-    PHP_PKGS="$PHP_PKGS php${v}-dev libphp${v}-embed"
-done
 # Core needs the Rust toolchain (--otel); modules reuse the common core config
 # without it, but installing cargo/rustc unconditionally keeps this one path.
 # lsb-release is a real build dep (pkg/deb/Makefile + debian/rules.in derive the
@@ -410,7 +401,6 @@ apt_retry apt-get install -y --no-install-recommends \
     build-essential debhelper devscripts fakeroot lintian lsb-release \
     libxml2-utils xsltproc pkg-config git \
     libssl-dev libpcre2-dev clang llvm cargo rustc \
-    $PHP_PKGS \
     python3.13-dev
 
 echo 'DEBUILD_LINTIAN=no' > "$HOME/.devscripts"
@@ -483,8 +473,17 @@ rustc --version
 # the wasm module needs it and no default target builds that module.
 make -C pkg/contrib fetch PKGS="njs wasi-sysroot libunit-wasm"
 
-make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" \
-     VERSION="$PKG_VERSION" $TARGETS
+# Sury PHP can upgrade PCRE2 beyond what plain trixie provides.
+set -- -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" VERSION="$PKG_VERSION"
+make "$@" $NATIVE_TARGETS
+
+setup_sury_if_needed "$NEED_PHP"
+PHP_PKGS=()
+for v in $NEED_PHP; do
+    PHP_PKGS+=("php${v}-dev" "libphp${v}-embed")
+done
+apt_retry apt-get install -y --no-install-recommends libpcre2-dev "${PHP_PKGS[@]}"
+make "$@" $PHP_TARGETS
 echo "=== produced debs ==="
 ls -la pkg/deb/debs/
 EOS
@@ -725,7 +724,7 @@ if $DO_BUILD; then
         info "DRY-RUN: docker run --rm -v ${REPO_ROOT}:/unit -w /unit \\"
         info "         -v ${REPO_ROOT}/pkg/deb/sury-setup.sh:/sury-setup.sh:ro \\"
         info "         -v ${REPO_ROOT}/pkg/deb/mirror-setup.sh:/mirror-setup.sh:ro \\"
-        info "         -e TARGETS=\"${BUILD_TARGETS}\" -e CLEAN=${CLEAN} -e MODULES_ONLY=${MODULES_ONLY} \\"
+        info "         -e NATIVE_TARGETS=\"${native_targets}\" -e PHP_TARGETS=\"${php_targets# }\" -e CLEAN=${CLEAN} -e MODULES_ONLY=${MODULES_ONLY} \\"
         info "         -e SURY=${SURY_MODE} -e NEED_PHP=\"${PHP_VERSIONS}\" -e RUNDIR=${RUNDIR} -e PKG_VERSION=${PKG_VERSION} \\"
         info "         -e DEB_MIRROR=${DEB_MIRROR} -e SURY_MIRROR=${SURY_MIRROR} \\"
         info "         -e RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER} -e RUSTUP_UPDATE_ROOT=${RUSTUP_UPDATE_ROOT} -e RUSTUP_INIT_URL=${RUSTUP_INIT_URL} -e CARGO_MIRROR=${CARGO_MIRROR} \\"
@@ -735,7 +734,8 @@ if $DO_BUILD; then
             -v "${REPO_ROOT}:/unit" -w /unit \
             -v "${REPO_ROOT}/pkg/deb/sury-setup.sh:/sury-setup.sh:ro" \
             -v "${REPO_ROOT}/pkg/deb/mirror-setup.sh:/mirror-setup.sh:ro" \
-            -e TARGETS="${BUILD_TARGETS}" \
+            -e NATIVE_TARGETS="${native_targets}" \
+            -e PHP_TARGETS="${php_targets# }" \
             -e CLEAN="${CLEAN}" \
             -e MODULES_ONLY="${MODULES_ONLY}" \
             -e SURY="${SURY_MODE}" \

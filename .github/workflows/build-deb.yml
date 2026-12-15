@@ -188,16 +188,13 @@ jobs:
             pkg/contrib/tarballs/wasi-sysroot-*.tar.gz
           key: contrib-tarballs-${{ hashFiles('pkg/contrib/src/*/version', 'pkg/contrib/src/*/SHA512SUMS') }}
 
-      - name: Install build dependencies (PHP via deb.sury.org when needed)
+      - name: Install native build dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -eux
           . ./pkg/deb/sury-setup.sh
           apt_retry apt-get update
-          # Enable deb.sury.org only when a requested libphpX.Y-embed runtime is
-          # missing from base apt (honors $SURY: auto|on|off). See sury-setup.sh.
-          setup_sury_if_needed "8.3 8.4 8.5"
           # lsb-release is a real build dep (pkg/deb/Makefile + debian/rules.in
           # derive CODENAME via `lsb_release -cs`); keep it independent of sury.
           # curl is the pkg/contrib downloader (njs/wasmtime/wasi-sysroot) and is
@@ -206,14 +203,11 @@ jobs:
             build-essential debhelper devscripts fakeroot lintian lsb-release \
             libxml2-utils xsltproc pkg-config git curl \
             libssl-dev libpcre2-dev clang llvm \
-            cargo rustc \
-            php8.3-dev libphp8.3-embed \
-            php8.4-dev libphp8.4-embed \
-            php8.5-dev libphp8.5-embed \
-            python3.13-dev
+            cargo rustc python3.13-dev
 
       - name: Build .deb packages
         env:
+          DEBIAN_FRONTEND: noninteractive
           # The merged 1.35.6 otel stack (tonic 0.14 + icu 2.2) needs rustc >=
           # 1.88, but Debian trixie's apt rust is 1.85. Pin the same toolchain
           # pkg/deb/build-local.sh installs; bump deliberately when a dependency
@@ -264,9 +258,17 @@ jobs:
           # wasmtime is excluded: only the unbuilt wasm module needs it.
           make -C pkg/contrib fetch PKGS="njs wasi-sysroot libunit-wasm"
 
-          make -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" \
-            VERSION="$PKG_VERSION" RELEASE="$RELEASE" \
-            unit unit-php83 unit-php84 unit-php85 unit-python313
+          # Sury PHP can upgrade PCRE2 beyond what plain trixie provides.
+          set -- -C pkg/deb BRAND="$BRAND" RUNTIME="$RUNTIME" RUNDIR="$RUNDIR" \
+            VERSION="$PKG_VERSION" RELEASE="$RELEASE"
+          make "$@" unit unit-python313
+
+          . ./pkg/deb/sury-setup.sh
+          setup_sury_if_needed "8.3 8.4 8.5"
+          apt_retry apt-get install -y --no-install-recommends \
+            libpcre2-dev php8.3-dev libphp8.3-embed \
+            php8.4-dev libphp8.4-embed php8.5-dev libphp8.5-embed
+          make "$@" unit-php83 unit-php84 unit-php85
           ls -la pkg/deb/debs/
 
       - name: Upload .deb as workflow artifact
