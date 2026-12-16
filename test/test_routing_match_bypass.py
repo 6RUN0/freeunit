@@ -1,19 +1,31 @@
-# -*- coding: utf-8 -*-
 """Pin route rules whose result a client can flip by the shape of its input.
 
 Strict xfails flag differences between the expected deny policy and route
 matching semantics. An XPASS requires reviewing the expectation.
 """
 
+import json
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-
+from conftest import unit_run, unit_stop
 from unit.applications.lang.python import ApplicationPython
+from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}}
 
 client = ApplicationPython()
+
+INVALID_UTF8_POLICY_PATH = 'settings/http/route_regex_invalid_utf8'
+
+REGEX_TWIN_INVALID_CASES = [
+    ({"uri": "~^/[а-я]+/admin/"}, '/%D1%80/admin/x%FF'),
+    ({"uri": "~^/\\p{Cyrillic}+/admin/"}, '/%D0%BF/admin/x%FF'),
+    ({"uri": "~(?i)^/админ/"}, '/%D0%90%D0%94%D0%9C%D0%98%D0%9D/x%FF'),
+    ({"arguments": {"n": "~^[а-я]+-admin"}}, '/?n=%D1%80-admin%FF'),
+]
 
 
 def configure_routes(routes):
@@ -34,6 +46,37 @@ def configure_deny(match, status=403):
             {"action": {"return": 200}},
         ]
     )
+
+
+def configure_policy_deny(match, policy, status=403):
+    """Configure a deny route and the invalid UTF-8 regex policy together."""
+    assert 'success' in client.conf(
+        {
+            "settings": {"http": {"route_regex_invalid_utf8": policy}},
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {"match": match, "action": {"return": status}},
+                {"action": {"return": 200}},
+            ],
+            "applications": {},
+        }
+    )
+
+
+def configure_policy_parent():
+    """Create the parent object before testing a scalar policy update."""
+    assert 'success' in client.conf({"http": {}}, 'settings')
+
+
+def assert_reject_policy_requires_unicode_regex():
+    """Require bytes compatibility and a precise unsupported-mode error."""
+    configure_policy_parent()
+    assert 'success' in client.conf('"bytes"', INVALID_UTF8_POLICY_PATH)
+
+    response = client.conf('"reject"', INVALID_UTF8_POLICY_PATH)
+    assert 'error' in response
+    assert 'requires PCRE2 with Unicode support' in response['detail']
+    assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'bytes'
 
 
 @pytest.fixture
@@ -79,12 +122,7 @@ def test_routes_regex_twin_deny_valid(require_regex_utf, match, url):
 )
 @pytest.mark.parametrize(
     'match, url',
-    [
-        ({"uri": "~^/[а-я]+/admin/"}, '/%D1%80/admin/x%FF'),
-        ({"uri": "~^/\\p{Cyrillic}+/admin/"}, '/%D0%BF/admin/x%FF'),
-        ({"uri": "~(?i)^/админ/"}, '/%D0%90%D0%94%D0%9C%D0%98%D0%9D/x%FF'),
-        ({"arguments": {"n": "~^[а-я]+-admin"}}, '/?n=%D1%80-admin%FF'),
-    ],
+    REGEX_TWIN_INVALID_CASES,
     ids=['class', 'property', 'caseless', 'argument'],
 )
 def test_routes_regex_twin_deny_invalid_byte(require_regex_utf, match, url):
@@ -93,6 +131,39 @@ def test_routes_regex_twin_deny_invalid_byte(require_regex_utf, match, url):
     assert (
         client.get(url=url)['status'] == 403
     ), 'invalid byte must not bypass the deny rule'
+
+
+@pytest.mark.parametrize(
+    'match, url',
+    REGEX_TWIN_INVALID_CASES,
+    ids=['class', 'property', 'caseless', 'argument'],
+)
+def test_routes_regex_twin_invalid_byte_default(require_regex_utf, match, url):
+    configure_deny(match)
+
+    assert client.get(url=url)['status'] == 200
+
+
+@pytest.mark.parametrize(
+    'match, url',
+    REGEX_TWIN_INVALID_CASES,
+    ids=['class', 'property', 'caseless', 'argument'],
+)
+def test_routes_regex_twin_invalid_byte_bytes(require_regex_utf, match, url):
+    configure_policy_deny(match, 'bytes')
+
+    assert client.get(url=url)['status'] == 200
+
+
+@pytest.mark.parametrize(
+    'match, url',
+    REGEX_TWIN_INVALID_CASES,
+    ids=['class', 'property', 'caseless', 'argument'],
+)
+def test_routes_regex_twin_invalid_byte_reject(require_regex_utf, match, url):
+    configure_policy_deny(match, 'reject')
+
+    assert client.get(url=url)['status'] == 400
 
 
 @pytest.mark.xfail(
@@ -113,6 +184,274 @@ def test_routes_regex_twin_deny_query_other_argument(require_regex_utf):
         ]
         == 403
     ), 'an invalid byte in another argument must not bypass the rule'
+
+
+@pytest.mark.parametrize(
+    'policy, status', [(None, 200), ('bytes', 200), ('reject', 400)]
+)
+def test_routes_regex_query_invalid_byte_policy(require_regex_utf, policy, status):
+    match = {"query": "~(?i)админ"}
+    if policy is None:
+        configure_deny(match)
+    else:
+        configure_policy_deny(match, policy)
+
+    response = client.get(
+        url='/?role=%D0%90%D0%94%D0%9C%D0%98%D0%9D&x=%FF'
+    )
+    assert response['status'] == status
+
+
+def test_routes_regex_negative_invalid_byte_reject(require_regex_utf):
+    configure_policy_deny({"uri": "!~^/[а-я]+$"}, 'reject')
+
+    assert client.get(url='/%D1%80%FF')['status'] == 400
+
+
+def test_routes_regex_header_invalid_byte_reject(require_regex_utf):
+    configure_policy_deny({"headers": {"x-value": "~^a.*$"}}, 'reject')
+
+    response = client.http(
+        b'GET / HTTP/1.1\r\nHost: localhost\r\nX-Value: a\xff\r\n'
+        b'Connection: close\r\n\r\n',
+        raw=True,
+        encoding='latin-1',
+    )
+    assert response['status'] == 400
+
+
+def test_routes_regex_cookie_invalid_byte_reject(require_regex_utf):
+    configure_policy_deny({"cookies": {"session": "~^a.*$"}}, 'reject')
+
+    response = client.http(
+        b'GET / HTTP/1.1\r\nHost: localhost\r\nCookie: session=a\xff\r\n'
+        b'Connection: close\r\n\r\n',
+        raw=True,
+        encoding='latin-1',
+    )
+    assert response['status'] == 400
+
+
+def test_routes_regex_utf_only_invalid_byte_reject(require_regex_utf):
+    configure_policy_deny({"uri": "~^/\\x{43f}$"}, 'reject')
+
+    assert client.get(url='/%FF')['status'] == 400
+
+
+@pytest.mark.parametrize(
+    'match',
+    [
+        {"uri": r"~(?<=\C)a"},
+        {"headers": {"X-First": "~a", "X-Second": r"~(?<=\C)a"}},
+    ],
+)
+def test_routes_regex_byte_only_policy_update(require_regex_utf, match):
+    """A byte-wide lookbehind cannot run in UTF mode."""
+    configure_policy_deny(match, 'bytes')
+    response = client.conf('"reject"', INVALID_UTF8_POLICY_PATH)
+    assert 'UTF-8 route regular expression' in response['detail']
+    assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'bytes'
+
+
+def test_routes_regex_byte_only_route_update(require_regex_utf):
+    configure_policy_deny({"uri": "~^/ok$"}, 'reject')
+    response = client.conf({"uri": r"~(?<=\C)a"}, 'routes/0/match')
+    assert 'UTF-8 route regular expression' in response['detail']
+    assert client.get(url='/ok')['status'] == 403
+
+
+def test_routes_regex_policy_excludes_mime_types(require_regex_utf, temp_dir):
+    """Byte-only filters on response types do not select a route."""
+    types = [r"~(?<=\C)ext/plain"]
+    Path(temp_dir, 'file.txt').write_text('ok')
+    assert 'success' in client.conf(
+        {
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [{"action": {"share": f"{temp_dir}$uri", "types": types}}],
+            "settings": {
+                "http": {
+                    "route_regex_invalid_utf8": "reject",
+                    "compression": {"types": types, "compressors": []},
+                }
+            },
+        }
+    )
+    assert client.get(url='/file.txt')['status'] == 200
+
+
+def test_routes_regex_invalid_byte_reject_stops_route_selection(require_regex_utf):
+    assert 'success' in client.conf(
+        {
+            "settings": {"http": {"route_regex_invalid_utf8": "reject"}},
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {
+                    "match": {"uri": "~^/[а-я]+/admin/"},
+                    "action": {"return": 403},
+                },
+                {"action": {"return": 204}},
+            ],
+            "applications": {},
+        }
+    )
+
+    assert client.get(url='/%D1%80/admin/x%FF')['status'] == 400
+
+
+def test_routes_regex_invalid_byte_reject_skips_unreached_regex(require_regex_utf):
+    assert 'success' in client.conf(
+        {
+            "settings": {"http": {"route_regex_invalid_utf8": "reject"}},
+            "listeners": {"*:8080": {"pass": "routes"}},
+            "routes": [
+                {"match": {"uri": "/public/*"}, "action": {"return": 204}},
+                {
+                    "match": {"uri": "~^/[а-я]+/admin/"},
+                    "action": {"return": 403},
+                },
+            ],
+            "applications": {},
+        }
+    )
+
+    assert client.get(url='/public/x%FF')['status'] == 204
+
+
+def test_routes_regex_valid_utf8_reject(require_regex_utf):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'reject')
+
+    assert client.get(url='/%D1%80/admin/x')['status'] == 403
+
+
+def test_routes_regex_invalid_utf8_policy_stored(require_regex_utf):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'reject')
+
+    assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'reject'
+
+
+def test_routes_regex_invalid_utf8_policy_delete_restores_bytes(require_regex_utf):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'reject')
+    assert 'success' in client.conf_delete(INVALID_UTF8_POLICY_PATH)
+
+    args = client._get_args(f'/config/{INVALID_UTF8_POLICY_PATH}')
+    assert client.get(**args)['status'] == 404
+    assert client.get(url='/%D1%80/admin/x%FF')['status'] == 200
+
+
+def test_routes_regex_invalid_utf8_policy_changes_to_reject(require_regex_utf):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'bytes')
+    assert 'success' in client.conf('"reject"', INVALID_UTF8_POLICY_PATH)
+
+    assert client.get(url='/%D1%80/admin/x%FF')['status'] == 400
+
+
+def test_routes_regex_invalid_utf8_policy_changes_to_bytes(require_regex_utf):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'reject')
+    assert 'success' in client.conf('"bytes"', INVALID_UTF8_POLICY_PATH)
+
+    assert client.get(url='/%D1%80/admin/x%FF')['status'] == 200
+
+
+@pytest.mark.parametrize('policy', ['drop', True, 1, None])
+def test_routes_regex_invalid_utf8_policy_rejects_invalid_value(policy):
+    configure_policy_parent()
+    response = client.conf(json.dumps(policy), INVALID_UTF8_POLICY_PATH)
+
+    assert 'error' in response
+    assert response['location']['path'] == f'/{INVALID_UTF8_POLICY_PATH}'
+
+
+def test_routes_regex_invalid_utf8_policy_failed_update_keeps_bytes(
+    require_regex_utf,
+):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'bytes')
+    assert 'error' in client.conf('"drop"', INVALID_UTF8_POLICY_PATH)
+
+    assert client.get(url='/%D1%80/admin/x%FF')['status'] == 200
+
+
+def test_routes_regex_invalid_utf8_reject_requires_regex():
+    response = client.conf(
+        [{"match": {"uri": "~^/a$"}, "action": {"return": 200}}],
+        'routes',
+    )
+    if 'success' in response:
+        pytest.skip('regex supported')
+
+    assert_reject_policy_requires_unicode_regex()
+
+
+def test_routes_regex_invalid_utf8_reject_requires_unicode_regex():
+    response = client.conf(
+        [{"match": {"uri": "~^/\\x{43f}$"}, "action": {"return": 200}}],
+        'routes',
+    )
+    if 'success' in response:
+        pytest.skip('Unicode regex supported')
+
+    assert_reject_policy_requires_unicode_regex()
+
+
+def test_routes_regex_invalid_utf8_policy_updates_keepalive_request(
+    require_regex_utf,
+):
+    configure_policy_deny({"uri": "~^/[а-я]+/admin/"}, 'bytes')
+    response, sock = client.get(
+        url='/%D1%80/admin/x%FF',
+        headers={'Host': 'localhost', 'Connection': 'keep-alive'},
+        start=True,
+        read_timeout=1,
+    )
+    assert response['status'] == 200
+
+    assert 'success' in client.conf('"reject"', INVALID_UTF8_POLICY_PATH)
+
+    response = client.get(
+        url='/%D1%80/admin/x%FF',
+        sock=sock,
+        headers={'Host': 'localhost', 'Connection': 'close'},
+        read_timeout=5,
+    )
+    assert response['status'] == 400
+
+
+def test_routes_regex_reject_restart(
+    require_regex_utf, requires_restart, monkeypatch
+):
+    """Restoring routes before settings must not lose the rejection policy."""
+    configure_policy_deny({"uri": "~^/.*$"}, 'reject')
+    conf = client.conf_get()
+    conf['settings'] = conf.pop('settings')
+    unit_stop()
+    monkeypatch.setattr(Status, '_check_zeros', lambda: None)
+    with tempfile.TemporaryDirectory(prefix='unit-state-') as state:
+        (Path(state) / 'conf.json').write_text(json.dumps(conf))
+        try:
+            unit_run(state_dir=state)
+            assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'reject'
+            assert client.get(url='/%FF')['status'] == 400
+        finally:
+            unit_stop()
+
+
+def test_routes_regex_reject_concurrent(require_regex_utf, findall):
+    """A rejected value must not affect other requests or flood the log."""
+    configure_policy_deny({"uri": "~^/.*$"}, 'reject')
+
+    def request(url):
+        return ApplicationPython().get(url=url)['status']
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        statuses = list(pool.map(request, ['/%FF', '/ok'] * 8))
+    assert statuses == [400, 403] * 8
+    assert not findall(r'pcre2_match\(\) got invalid UTF-8')
+
+
+def test_routes_regex_reject_preserves_limit_error(require_regex_utf):
+    """Only UTF errors become 400, not a match limit on valid input."""
+    configure_policy_deny({"headers": {"X-Blah": "~^(.*),(.*)[xy]$"}}, 'reject')
+    headers = {'Host': 'localhost', 'X-Blah': ',' * 1500, 'Connection': 'close'}
+    assert client.get(headers=headers)['status'] == 500
 
 
 def test_routes_regex_twin_negated_invalid_byte(require_regex_utf):

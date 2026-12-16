@@ -46,6 +46,15 @@ NXT_EXPORT nxt_regex_t *nxt_regex_compile(nxt_mp_t *mp, nxt_str_t *source,
 NXT_EXPORT nxt_regex_match_t *nxt_regex_match_create(nxt_mp_t *mp, size_t size);
 NXT_EXPORT nxt_int_t nxt_regex_match(nxt_regex_t *re, u_char *subject,
     size_t length, nxt_regex_match_t *match);
+#if (NXT_HAVE_PCRE2)
+/* Allocation failure has no source offset, including end of pattern. */
+#define NXT_REGEX_ALLOC_FAILED  SIZE_MAX
+
+/* Only patterns marked by nxt_regex_require_utf() can return this result. */
+#define NXT_REGEX_INVALID_UTF8  (-5)
+nxt_bool_t nxt_regex_utf_available(void);
+nxt_int_t nxt_regex_require_utf(nxt_regex_t *re);
+#endif
 #if (NXT_REGEX_JIT)
 NXT_EXPORT nxt_bool_t nxt_regex_jit_compiled(nxt_regex_t *re);
 #endif

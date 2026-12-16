@@ -1,6 +1,15 @@
 
 Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
+    *) Feature: the "route_regex_invalid_utf8" HTTP setting selects what
+       route regular expressions do when the value they inspect is not valid
+       UTF-8.  The default, "bytes", retries with a byte-mode twin of the
+       pattern or returns 500 if none exists.  "reject" returns status 400
+       instead.  It applies only to values inspected by route regular
+       expressions, not to the whole request.  A configuration that combines
+       "reject" with a byte-only route pattern is rejected.  "reject" also
+       requires PCRE2 with Unicode support.
+
     *) Change: with a PCRE2 library built with Unicode support, route
        regexes match in UTF-8 mode: "." and a character class match one
        whole UTF-8 character, not one byte, and "\xHH" is a code point, so

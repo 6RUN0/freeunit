@@ -61,6 +61,9 @@ static nxt_int_t nxt_regex_test_utf(void);
 static nxt_int_t nxt_regex_test_restrict(void);
 static nxt_int_t nxt_regex_jit_test(nxt_thread_t *thr);
 static nxt_int_t nxt_regex_warn_test(nxt_thread_t *thr);
+#if (NXT_HAVE_PCRE2)
+static nxt_int_t nxt_regex_reject_utf8_test(nxt_thread_t *thr);
+#endif
 static nxt_int_t nxt_regex_ascii_test(nxt_thread_t *thr);
 static int nxt_regex_ascii_test_child(void *data);
 
@@ -494,6 +497,13 @@ nxt_regex_test(nxt_thread_t *thr)
                    "invalid UTF-8 fragments returned %i, expected %i",
                    NXT_REGEX_TEST_FRAGMENTS, utf_fragments,
                    (nxt_int_t) NXT_ERROR);
+
+#if (NXT_HAVE_PCRE2)
+    ret = nxt_regex_reject_utf8_test(thr);
+    if (ret != NXT_OK) {
+        return ret;
+    }
+#endif
 
     ret = nxt_regex_warn_test(thr);
     if (ret != NXT_OK) {
@@ -956,6 +966,69 @@ nxt_regex_warn_test(nxt_thread_t *thr)
 
     return NXT_OK;
 }
+
+
+#if (NXT_HAVE_PCRE2)
+
+/* A shared match context must not carry the policy into the next pattern. */
+static nxt_int_t
+nxt_regex_reject_utf8_test(nxt_thread_t *thr)
+{
+    u_char             subject[2001];
+    nxt_mp_t           *mp;
+    nxt_int_t          ret;
+    nxt_regex_t        *strict, *bytes, *only, *limit, *legacy;
+    nxt_regex_match_t  *match;
+
+    if (!nxt_regex_test_utf()) {
+        return NXT_OK;
+    }
+
+    mp = nxt_mp_create(1024, 128, 256, 32);
+    if (mp == NULL) {
+        return NXT_ERROR;
+    }
+
+    ret = NXT_ERROR;
+    match = nxt_regex_match_create(mp, 1);
+    strict = nxt_regex_test_compile(thr, mp, "^/.*$");
+    legacy = nxt_regex_test_compile(thr, mp, "^/.*$");
+    bytes = nxt_regex_test_compile(thr, mp, "^/\xff$");
+    only = nxt_regex_test_compile(thr, mp, "^/\\x{43f}$");
+    limit = nxt_regex_test_compile(thr, mp, "^/(.*)/(.*)[xy]$");
+
+    if (match == NULL || strict == NULL || legacy == NULL || bytes == NULL
+        || only == NULL || limit == NULL)
+    {
+        goto done;
+    }
+
+    nxt_memset(subject, '/', sizeof(subject));
+
+    if (nxt_regex_require_utf(strict) == NXT_OK
+        && nxt_regex_require_utf(only) == NXT_OK
+        && nxt_regex_require_utf(limit) == NXT_OK
+        && nxt_regex_require_utf(bytes) == NXT_DECLINED
+        && nxt_regex_match(strict, (u_char *) "/\xff", 2, match)
+           == NXT_REGEX_INVALID_UTF8
+        && nxt_regex_match(legacy, (u_char *) "/\xff", 2, match) == 1
+        && nxt_regex_match(only, (u_char *) "/\xff", 2, match)
+           == NXT_REGEX_INVALID_UTF8
+        && nxt_regex_match(strict, (u_char *) "/a", 2, match) == 1
+        && nxt_regex_match(strict, (u_char *) "/\xd0\xbf", 3, match) == 1
+        && nxt_regex_match(limit, subject, sizeof(subject), match) == NXT_ERROR)
+    {
+        ret = NXT_OK;
+    }
+
+done:
+
+    nxt_mp_destroy(mp);
+    NXT_TEST_CHECK(thr->log, ret == NXT_OK, "regex UTF-8 policy test failed");
+    return ret;
+}
+
+#endif
 
 
 /*

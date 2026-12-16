@@ -141,6 +141,8 @@ static nxt_int_t nxt_conf_vldt_python_protocol(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_python_prefix(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
+static nxt_int_t nxt_conf_vldt_route_regex_invalid_utf8(
+    nxt_conf_validation_t *vldt, nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_listen_threads(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data);
 static nxt_int_t nxt_conf_vldt_min_rate(nxt_conf_validation_t *vldt,
@@ -458,6 +460,10 @@ static nxt_conf_vldt_object_t  nxt_conf_vldt_http_members[] = {
     }, {
         .name       = nxt_string("discard_unsafe_fields"),
         .type       = NXT_CONF_VLDT_BOOLEAN,
+    }, {
+        .name       = nxt_string("route_regex_invalid_utf8"),
+        .type       = NXT_CONF_VLDT_STRING,
+        .validator  = nxt_conf_vldt_route_regex_invalid_utf8,
     }, {
         .name       = nxt_string("websocket"),
         .type       = NXT_CONF_VLDT_OBJECT,
@@ -2848,6 +2854,54 @@ nxt_conf_vldt_python_prefix(nxt_conf_validation_t *vldt,
     return NXT_OK;
 }
 
+
+/* Routes may precede settings in the document under validation. */
+nxt_bool_t
+nxt_conf_reject_invalid_regex_utf8(nxt_conf_value_t *root)
+{
+    nxt_str_t         policy;
+    nxt_conf_value_t  *value;
+
+    static const nxt_str_t  path =
+        nxt_string("/settings/http/route_regex_invalid_utf8");
+
+    value = nxt_conf_get_path(root, &path);
+    if (value == NULL || nxt_conf_type(value) != NXT_CONF_STRING) {
+        return 0;
+    }
+
+    nxt_conf_get_string(value, &policy);
+    return nxt_str_eq(&policy, "reject", 6);
+}
+
+
+static nxt_int_t
+nxt_conf_vldt_route_regex_invalid_utf8(nxt_conf_validation_t *vldt,
+    nxt_conf_value_t *value, void *data)
+{
+    nxt_str_t  policy;
+
+    nxt_conf_get_string(value, &policy);
+    if (nxt_str_eq(&policy, "bytes", 5)) {
+        return NXT_OK;
+    }
+
+    if (!nxt_str_eq(&policy, "reject", 6)) {
+        return nxt_conf_vldt_error(vldt, "The \"route_regex_invalid_utf8\" "
+                                   "must be \"bytes\" or \"reject\".");
+    }
+
+#if (NXT_HAVE_PCRE2)
+    if (nxt_regex_utf_available()) {
+        return NXT_OK;
+    }
+#endif
+
+    return nxt_conf_vldt_error(vldt, "The \"reject\" policy requires PCRE2 "
+                               "with Unicode support.");
+}
+
+
 static nxt_int_t
 nxt_conf_vldt_listen_threads(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data)
@@ -3297,8 +3351,10 @@ static nxt_int_t
 nxt_conf_vldt_match_patterns(nxt_conf_validation_t *vldt,
     nxt_conf_value_t *value, void *data)
 {
+    void       *saved;
     nxt_int_t  ret;
 
+    saved = vldt->ctx;
     vldt->ctx = data;
 
     if (nxt_conf_type(value) == NXT_CONF_ARRAY) {
@@ -3310,7 +3366,7 @@ nxt_conf_vldt_match_patterns(nxt_conf_validation_t *vldt,
         ret = nxt_conf_vldt_match_pattern(vldt, value);
     }
 
-    vldt->ctx = NULL;
+    vldt->ctx = saved;
 
     return ret;
 }
@@ -3349,6 +3405,11 @@ nxt_conf_vldt_match_pattern(nxt_conf_validation_t *vldt,
 
         re = nxt_regex_compile(vldt->pool, &pattern, &err);
         if (nxt_slow_path(re == NULL)) {
+#if (NXT_HAVE_PCRE2)
+            if (err.offset == NXT_REGEX_ALLOC_FAILED) {
+                return NXT_ERROR;
+            }
+#endif
             if (err.offset < pattern.length) {
                 return nxt_conf_vldt_error(vldt, "Invalid regular expression: "
                                            "%s at offset %d",
@@ -3358,6 +3419,16 @@ nxt_conf_vldt_match_pattern(nxt_conf_validation_t *vldt,
             return nxt_conf_vldt_error(vldt, "Invalid regular expression: %s",
                                        err.msg);
         }
+
+#if (NXT_HAVE_PCRE2)
+        /* Static and compression type filters have no route field name. */
+        if (vldt->ctx != NULL && nxt_conf_reject_invalid_regex_utf8(vldt->conf)
+            && nxt_regex_require_utf(re) != NXT_OK)
+        {
+            return nxt_conf_vldt_error(vldt, "The \"reject\" policy requires "
+                                       "a UTF-8 route regular expression.");
+        }
+#endif
 
         return NXT_OK;
 #else

@@ -4693,6 +4693,92 @@ paths:
         "404":
           $ref: "#/components/responses/responseNotFound"
 
+  /config/settings/http/route_regex_invalid_utf8:
+    summary: "Endpoint for the `route_regex_invalid_utf8` option in `http`"
+    get:
+      operationId: getSettingsRouteRegexInvalidUtf8
+      summary: "Retrieve the route_regex_invalid_utf8 option from http settings"
+      description: "Retrieves the `route_regex_invalid_utf8` option that
+        controls how route regular expressions handle a value that is not
+        valid UTF-8."
+
+      tags:
+        - settings
+        - config
+
+      responses:
+        "200":
+          description: "OK; the `route_regex_invalid_utf8` option exists in
+            the configuration."
+
+          content:
+            application/json:
+              schema:
+                type: string
+                enum: [bytes, reject]
+
+              examples:
+                RouteRegexInvalidUtf8:
+                  value: reject
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+    put:
+      operationId: updateSettingsRouteRegexInvalidUtf8
+      summary: "Create or overwrite the route_regex_invalid_utf8 option"
+      description: "Creates or overwrites the `route_regex_invalid_utf8`
+        option in the configuration.  `bytes` preserves byte-mode matching.
+        `reject` returns status 400 when an inspected route value is not valid
+        UTF-8; it requires PCRE2 with Unicode support and route patterns that
+        can be compiled in UTF-8 mode."
+
+      tags:
+        - settings
+        - config
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: string
+              enum: [bytes, reject]
+
+            examples:
+              RouteRegexInvalidUtf8:
+                value: reject
+
+      responses:
+        "200":
+          $ref: "#/components/responses/responseOkUpdated"
+
+        "400":
+          $ref: "#/components/responses/responseBadRequest"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
+        "500":
+          $ref: "#/components/responses/responseInternalError"
+
+    delete:
+      operationId: deleteSettingsRouteRegexInvalidUtf8
+      summary: "Delete the route_regex_invalid_utf8 option"
+      description: "Deletes the `route_regex_invalid_utf8` option from
+        the configuration.  The effective policy returns to `bytes`."
+
+      tags:
+        - settings
+        - config
+
+      responses:
+        "200":
+          $ref: "#/components/responses/responseOkDeleted"
+
+        "404":
+          $ref: "#/components/responses/responseNotFound"
+
   /config/settings/http/send_min_rate:
     summary: "Endpoint for the `send_min_rate` option in `http`"
     get:
@@ -6358,6 +6444,7 @@ components:
             idle_timeout: 180
             log_route: true
             max_body_size: 8388608
+            route_regex_invalid_utf8: bytes
             send_min_rate: 16384
             send_timeout: 30
             server_version: false
@@ -6640,6 +6727,7 @@ components:
           idle_timeout: 180
           log_route: true
           max_body_size: 8388608
+          route_regex_invalid_utf8: bytes
           send_min_rate: 16384
           send_timeout: 30
           server_version: false
@@ -6668,6 +6756,7 @@ components:
         idle_timeout: 180
         log_route: true
         max_body_size: 8388608
+        route_regex_invalid_utf8: bytes
         send_min_rate: 16384
         send_timeout: 30
         server_version: false
@@ -8340,6 +8429,18 @@ components:
             client’s request.  On 32-bit platforms, less than 2147483648."
 
           default: 8388608
+
+        route_regex_invalid_utf8:
+          type: string
+          enum: [bytes, reject]
+          description: "Controls how route regular expressions handle a value
+            that is not valid UTF-8.  `bytes` retries with a byte-mode twin of
+            the pattern or returns 500 if none exists.
+            `reject` returns status 400 and requires PCRE2 with
+            Unicode support and route patterns that compile in UTF-8 mode.
+            The setting applies only to values inspected by route regular
+            expressions, not to the whole request."
+          default: bytes
 
         send_min_rate:
           type: integer

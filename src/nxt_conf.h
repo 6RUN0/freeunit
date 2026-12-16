@@ -144,6 +144,7 @@ void nxt_conf_json_position(u_char *start, const u_char *pos, nxt_uint_t *line,
     nxt_uint_t *column);
 
 nxt_int_t nxt_conf_validate(nxt_conf_validation_t *vldt);
+nxt_bool_t nxt_conf_reject_invalid_regex_utf8(nxt_conf_value_t *root);
 
 /*
  * Checks every string in the tree -- values and member names alike -- for

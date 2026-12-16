@@ -3697,6 +3697,7 @@ nxt_router_conf_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
     conf = nxt_conf_get_path(root, &routes_path);
     if (nxt_fast_path(conf != NULL)) {
+        tmcf->reject_invalid_regex_utf8 = nxt_conf_reject_invalid_regex_utf8(root);
         routes = nxt_http_routes_create(task, tmcf, conf);
         if (nxt_slow_path(routes == NULL)) {
             return NXT_ERROR;

@@ -35,9 +35,8 @@
  * whole UTF-8 character, and "\xHH" is a code point.  A subject such as a
  * request path or a header value may hold any bytes.  In UTF mode
  * pcre2_match() checks the subject first and returns one of the
- * PCRE2_ERROR_UTF8_ERR* codes if it is not valid UTF-8.  Such a subject is
- * then matched with a twin of the pattern that is compiled without UTF
- * mode, so it gets the same result as before UTF mode.
+ * PCRE2_ERROR_UTF8_ERR* codes if it is not valid UTF-8.  Unless the route
+ * requires UTF-8, retry with the byte-mode twin when one exists.
  *
  * PCRE2_MATCH_INVALID_UTF is not used.  With it, a pattern item that must
  * match an invalid byte does not match, so a client could choose a byte
@@ -133,6 +132,7 @@ struct nxt_regex_s {
     nxt_bool_t    jit;
     nxt_bool_t    bytes_jit;
     nxt_bool_t    utf;
+    nxt_bool_t    require_utf;
     nxt_atomic_t  warned_limit;
     nxt_atomic_t  warned_utf;
 };
@@ -208,10 +208,16 @@ nxt_regex_compile(nxt_mp_t *mp, nxt_str_t *source, nxt_regex_err_t *err)
     if (utf != 0) {
         re->code = nxt_pcre2_compile(source, utf, compile_ctx, &utf_errcode,
                                      &utf_erroffset);
+        if (re->code == NULL && utf_errcode == PCRE2_ERROR_HEAP_FAILED) {
+            goto alloc_fail;
+        }
     }
 
     re->bytes = nxt_pcre2_compile(source, 0, compile_ctx, &errcode,
                                   &erroffset);
+    if (re->bytes == NULL && errcode == PCRE2_ERROR_HEAP_FAILED) {
+        goto alloc_fail;
+    }
 
     if (re->code == NULL) {
 
@@ -264,6 +270,7 @@ nxt_regex_compile(nxt_mp_t *mp, nxt_str_t *source, nxt_regex_err_t *err)
     /* Only a UTF code checks the subject, so only it needs the ASCII test. */
 
     re->utf = nxt_pcre2_utf(re->code);
+    re->require_utf = 0;
 
     re->jit = 0;
     re->bytes_jit = 0;
@@ -336,7 +343,7 @@ compile_fail:
 
 alloc_fail:
 
-    err->offset = source->length;
+    err->offset = NXT_REGEX_ALLOC_FAILED;
     nxt_memcpy(err->msg, alloc_error, sizeof(alloc_error));
 
     return NULL;
@@ -570,6 +577,27 @@ nxt_pcre2_utf_options(void)
     }
 
     return utf ? PCRE2_UTF : 0;
+}
+
+
+/* Check the loaded library, which can differ from the build headers. */
+nxt_bool_t
+nxt_regex_utf_available(void)
+{
+    return nxt_pcre2_utf_options() != 0;
+}
+
+
+/* Set the policy at configuration time, before sharing the compiled code. */
+nxt_int_t
+nxt_regex_require_utf(nxt_regex_t *re)
+{
+    if (!re->utf) {
+        return NXT_DECLINED;
+    }
+
+    re->require_utf = 1;
+    return NXT_OK;
 }
 
 
@@ -814,9 +842,15 @@ nxt_regex_match(nxt_regex_t *re, u_char *subject, size_t length,
      * the callout budget is not spent.
      */
 
-    if (NXT_PCRE2_UTF_ERROR(ret) && re->bytes != NULL) {
-        ret = nxt_pcre2_match(re->bytes, subject, length, 0, re->bytes_jit,
-                              match);
+    if (NXT_PCRE2_UTF_ERROR(ret)) {
+        if (re->require_utf) {
+            return NXT_REGEX_INVALID_UTF8;
+        }
+
+        if (re->bytes != NULL) {
+            ret = nxt_pcre2_match(re->bytes, subject, length, 0, re->bytes_jit,
+                                  match);
+        }
     }
 
     if (nxt_slow_path(ret < PCRE2_ERROR_NOMATCH)) {

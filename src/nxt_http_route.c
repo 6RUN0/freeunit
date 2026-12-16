@@ -165,18 +165,20 @@ static nxt_http_route_t *nxt_http_route_create(nxt_task_t *task,
 static nxt_http_route_match_t *nxt_http_route_match_create(nxt_task_t *task,
     nxt_router_temp_conf_t *tmcf, nxt_conf_value_t *cv);
 static nxt_http_route_table_t *nxt_http_route_table_create(nxt_task_t *task,
-    nxt_mp_t *mp, nxt_conf_value_t *table_cv, nxt_http_route_object_t object,
+    nxt_router_temp_conf_t *tmcf, nxt_conf_value_t *table_cv,
+    nxt_http_route_object_t object,
     nxt_bool_t case_sensitive, nxt_http_uri_encoding_t encoding);
 static nxt_http_route_ruleset_t *nxt_http_route_ruleset_create(nxt_task_t *task,
-    nxt_mp_t *mp, nxt_conf_value_t *ruleset_cv, nxt_http_route_object_t object,
+    nxt_router_temp_conf_t *tmcf, nxt_conf_value_t *ruleset_cv,
+    nxt_http_route_object_t object,
     nxt_bool_t case_sensitive, nxt_http_uri_encoding_t encoding);
 static nxt_http_route_rule_t *nxt_http_route_rule_name_create(nxt_task_t *task,
-    nxt_mp_t *mp, nxt_conf_value_t *rule_cv, nxt_str_t *name,
+    nxt_router_temp_conf_t *tmcf, nxt_conf_value_t *rule_cv, nxt_str_t *name,
     nxt_bool_t case_sensitive, nxt_http_uri_encoding_t encoding);
 static nxt_http_route_rule_t *nxt_http_route_rule_create(nxt_task_t *task,
     nxt_mp_t *mp, nxt_conf_value_t *cv, nxt_bool_t case_sensitive,
     nxt_http_route_pattern_case_t pattern_case,
-    nxt_http_uri_encoding_t encoding);
+    nxt_http_uri_encoding_t encoding, nxt_bool_t reject_invalid_utf8);
 static int nxt_http_pattern_compare(const void *one, const void *two);
 static int nxt_http_addr_pattern_compare(const void *one, const void *two);
 static nxt_int_t nxt_http_route_pattern_create(nxt_task_t *task, nxt_mp_t *mp,
@@ -416,6 +418,7 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_http_route_match_t       *match;
     nxt_http_route_addr_rule_t   *addr_rule;
     nxt_http_route_match_conf_t  mtcf;
+    nxt_bool_t                   reject_invalid_utf8;
 
     static const nxt_str_t  if_path = nxt_string("/if");
     static const nxt_str_t  match_path = nxt_string("/match");
@@ -428,6 +431,7 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
     rtcf = tmcf->router_conf;
     mp = rtcf->mem_pool;
+    reject_invalid_utf8 = tmcf->reject_invalid_regex_utf8;
 
     condition = NULL;
 
@@ -484,7 +488,8 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     if (mtcf.scheme != NULL) {
         rule = nxt_http_route_rule_create(task, mp, mtcf.scheme, 1,
                                           NXT_HTTP_ROUTE_PATTERN_NOCASE,
-                                          NXT_HTTP_URI_ENCODING_NONE);
+                                          NXT_HTTP_URI_ENCODING_NONE,
+                                          reject_invalid_utf8);
         if (rule == NULL) {
             return NULL;
         }
@@ -509,7 +514,8 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
          */
         rule = nxt_http_route_rule_create(task, mp, mtcf.host, 1,
                                           NXT_HTTP_ROUTE_PATTERN_HOST,
-                                          NXT_HTTP_URI_ENCODING_NONE);
+                                          NXT_HTTP_URI_ENCODING_NONE,
+                                          reject_invalid_utf8);
         if (rule == NULL) {
             return NULL;
         }
@@ -523,7 +529,8 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     if (mtcf.uri != NULL) {
         rule = nxt_http_route_rule_create(task, mp, mtcf.uri, 1,
                                           NXT_HTTP_ROUTE_PATTERN_NOCASE,
-                                          NXT_HTTP_URI_ENCODING);
+                                          NXT_HTTP_URI_ENCODING,
+                                          reject_invalid_utf8);
         if (rule == NULL) {
             return NULL;
         }
@@ -537,7 +544,8 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     if (mtcf.method != NULL) {
         rule = nxt_http_route_rule_create(task, mp, mtcf.method, 1,
                                           NXT_HTTP_ROUTE_PATTERN_UPCASE,
-                                          NXT_HTTP_URI_ENCODING_NONE);
+                                          NXT_HTTP_URI_ENCODING_NONE,
+                                          reject_invalid_utf8);
         if (rule == NULL) {
             return NULL;
         }
@@ -549,7 +557,7 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     }
 
     if (mtcf.headers != NULL) {
-        table = nxt_http_route_table_create(task, mp, mtcf.headers,
+        table = nxt_http_route_table_create(task, tmcf, mtcf.headers,
                                             NXT_HTTP_ROUTE_HEADER, 0,
                                             NXT_HTTP_URI_ENCODING_NONE);
         if (table == NULL) {
@@ -561,7 +569,7 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     }
 
     if (mtcf.arguments != NULL) {
-        table = nxt_http_route_table_create(task, mp, mtcf.arguments,
+        table = nxt_http_route_table_create(task, tmcf, mtcf.arguments,
                                             NXT_HTTP_ROUTE_ARGUMENT, 1,
                                             NXT_HTTP_URI_ENCODING_PLUS);
         if (table == NULL) {
@@ -573,7 +581,7 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     }
 
     if (mtcf.cookies != NULL) {
-        table = nxt_http_route_table_create(task, mp, mtcf.cookies,
+        table = nxt_http_route_table_create(task, tmcf, mtcf.cookies,
                                             NXT_HTTP_ROUTE_COOKIE, 1,
                                             NXT_HTTP_URI_ENCODING_NONE);
         if (table == NULL) {
@@ -587,7 +595,8 @@ nxt_http_route_match_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     if (mtcf.query != NULL) {
         rule = nxt_http_route_rule_create(task, mp, mtcf.query, 1,
                                           NXT_HTTP_ROUTE_PATTERN_NOCASE,
-                                          NXT_HTTP_URI_ENCODING_PLUS);
+                                          NXT_HTTP_URI_ENCODING_PLUS,
+                                          reject_invalid_utf8);
         if (rule == NULL) {
             return NULL;
         }
@@ -759,7 +768,7 @@ nxt_http_action_init(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
 
 
 static nxt_http_route_table_t *
-nxt_http_route_table_create(nxt_task_t *task, nxt_mp_t *mp,
+nxt_http_route_table_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *table_cv, nxt_http_route_object_t object,
     nxt_bool_t case_sensitive, nxt_http_uri_encoding_t encoding)
 {
@@ -773,7 +782,7 @@ nxt_http_route_table_create(nxt_task_t *task, nxt_mp_t *mp,
     size = sizeof(nxt_http_route_table_t)
            + n * sizeof(nxt_http_route_ruleset_t *);
 
-    table = nxt_mp_alloc(mp, size);
+    table = nxt_mp_alloc(tmcf->router_conf->mem_pool, size);
     if (nxt_slow_path(table == NULL)) {
         return NULL;
     }
@@ -784,7 +793,7 @@ nxt_http_route_table_create(nxt_task_t *task, nxt_mp_t *mp,
     for (i = 0; i < n; i++) {
         ruleset_cv = nxt_conf_get_array_element_or_itself(table_cv, i);
 
-        ruleset = nxt_http_route_ruleset_create(task, mp, ruleset_cv, object,
+        ruleset = nxt_http_route_ruleset_create(task, tmcf, ruleset_cv, object,
                                                 case_sensitive, encoding);
         if (nxt_slow_path(ruleset == NULL)) {
             return NULL;
@@ -798,7 +807,7 @@ nxt_http_route_table_create(nxt_task_t *task, nxt_mp_t *mp,
 
 
 static nxt_http_route_ruleset_t *
-nxt_http_route_ruleset_create(nxt_task_t *task, nxt_mp_t *mp,
+nxt_http_route_ruleset_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *ruleset_cv, nxt_http_route_object_t object,
     nxt_bool_t case_sensitive, nxt_http_uri_encoding_t encoding)
 {
@@ -813,7 +822,7 @@ nxt_http_route_ruleset_create(nxt_task_t *task, nxt_mp_t *mp,
     size = sizeof(nxt_http_route_ruleset_t)
            + n * sizeof(nxt_http_route_rule_t *);
 
-    ruleset = nxt_mp_alloc(mp, size);
+    ruleset = nxt_mp_alloc(tmcf->router_conf->mem_pool, size);
     if (nxt_slow_path(ruleset == NULL)) {
         return NULL;
     }
@@ -831,7 +840,7 @@ nxt_http_route_ruleset_create(nxt_task_t *task, nxt_mp_t *mp,
     for (i = 0; i < n; i++) {
         rule_cv = nxt_conf_next_object_member(ruleset_cv, &name, &next);
 
-        rule = nxt_http_route_rule_name_create(task, mp, rule_cv, &name,
+        rule = nxt_http_route_rule_name_create(task, tmcf, rule_cv, &name,
                                                case_sensitive, encoding);
         if (nxt_slow_path(rule == NULL)) {
             return NULL;
@@ -846,16 +855,18 @@ nxt_http_route_ruleset_create(nxt_task_t *task, nxt_mp_t *mp,
 
 
 static nxt_http_route_rule_t *
-nxt_http_route_rule_name_create(nxt_task_t *task, nxt_mp_t *mp,
+nxt_http_route_rule_name_create(nxt_task_t *task, nxt_router_temp_conf_t *tmcf,
     nxt_conf_value_t *rule_cv, nxt_str_t *name, nxt_bool_t case_sensitive,
     nxt_http_uri_encoding_t encoding)
 {
     int64_t                hash;
+    nxt_mp_t               *mp;
     nxt_http_route_rule_t  *rule;
 
+    mp = tmcf->router_conf->mem_pool;
     rule = nxt_http_route_rule_create(task, mp, rule_cv, case_sensitive,
                                       NXT_HTTP_ROUTE_PATTERN_NOCASE,
-                                      encoding);
+                                      encoding, tmcf->reject_invalid_regex_utf8);
     if (nxt_slow_path(rule == NULL)) {
         return NULL;
     }
@@ -877,7 +888,7 @@ static nxt_http_route_rule_t *
 nxt_http_route_rule_create(nxt_task_t *task, nxt_mp_t *mp,
     nxt_conf_value_t *cv, nxt_bool_t case_sensitive,
     nxt_http_route_pattern_case_t pattern_case,
-    nxt_http_uri_encoding_t encoding)
+    nxt_http_uri_encoding_t encoding, nxt_bool_t reject_invalid_utf8)
 {
     size_t                    size;
     uint32_t                  i, n;
@@ -909,6 +920,14 @@ nxt_http_route_rule_create(nxt_task_t *task, nxt_mp_t *mp,
         if (nxt_slow_path(ret != NXT_OK)) {
             return NULL;
         }
+
+#if (NXT_HAVE_PCRE2)
+        if (reject_invalid_utf8 && pattern[i].regex
+            && nxt_regex_require_utf(pattern[i].u.regex) != NXT_OK)
+        {
+            return NULL;
+        }
+#endif
     }
 
     return rule;
@@ -962,7 +981,7 @@ nxt_http_route_types_rule_create(nxt_task_t *task, nxt_mp_t *mp,
 {
     return nxt_http_route_rule_create(task, mp, types, 0,
                                       NXT_HTTP_ROUTE_PATTERN_LOWCASE,
-                                      NXT_HTTP_URI_ENCODING_NONE);
+                                      NXT_HTTP_URI_ENCODING_NONE, 0);
 }
 
 
@@ -2198,7 +2217,12 @@ nxt_http_route_test_rule(nxt_http_request_t *r, nxt_http_route_rule_t *rule,
 
     while (pattern < end) {
         ret = nxt_http_route_pattern(r, pattern, start, length);
-        if (nxt_slow_path(ret == NXT_ERROR)) {
+        if (nxt_slow_path(ret < 0)) {
+#if (NXT_HAVE_PCRE2)
+            if (ret == NXT_REGEX_INVALID_UTF8) {
+                r->invalid_regex_utf8 = 1;
+            }
+#endif
             return NXT_ERROR;
         }
 

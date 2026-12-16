@@ -664,6 +664,11 @@ nxt_http_request_action(nxt_task_t *task, nxt_http_request_t *r,
             }
 
             if (action == NXT_HTTP_ACTION_ERROR) {
+                if (r->invalid_regex_utf8) {
+                    nxt_http_request_error(task, r, NXT_HTTP_BAD_REQUEST);
+                    return;
+                }
+
                 break;
             }
 

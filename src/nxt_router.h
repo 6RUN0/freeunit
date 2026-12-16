@@ -106,6 +106,7 @@ typedef struct {
     nxt_queue_t            previous;   /* of nxt_app_t */
 
     uint32_t               new_threads;
+    nxt_bool_t             reject_invalid_regex_utf8;
     uint32_t               stream;
     uint32_t               count;
 
