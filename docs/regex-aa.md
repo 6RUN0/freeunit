@@ -27,15 +27,19 @@ for mode in off on; do
 done
 for mode in off on; do
     python3 tools/perf/regex-bench.py "$work/aa-$mode.csv" \
-        --binary "$work/$mode/build/sbin/unitd"
+        --binary "$work/$mode/build/sbin/unitd" \
+        --default-policy-a bytes --default-policy-b bytes
 done
 ```
 
 Keep the CSVs and binaries for comparison. An existing output path is
-refused. Omit --binary to summarize a CSV. For A/B, add
-`--compare path/to/other/unitd` with matching build options. Only compare
-identical expected responses. A policy that rejects malformed input needs
-a separate rejection workload, not a throughput comparison with HTTP 200.
+refused. Each arm requires exactly one policy argument. `--policy-a bytes`
+sends the field; `--default-policy-a bytes` omits it and records the expected
+effective default. Arm B uses the matching `-b` arguments. Omit `--binary`
+to summarize a CSV. For A/B, add `--compare path/to/other/unitd` with matching
+build options. Only compare identical expected responses. A policy that
+rejects malformed input needs a separate rejection workload, not a throughput
+comparison with HTTP 200.
 
 ## Compare the route policies
 
@@ -45,10 +49,12 @@ fresh output directory. Set `bench` to the absolute path of
 `tools/perf/regex-bench.py`.
 
 ```sh
-python3 "$bench" aa.csv --binary "$old" --reverse
-python3 "$bench" default.csv --binary "$old" --compare "$new" --reverse
+python3 "$bench" aa.csv --binary "$old" --reverse \
+    --default-policy-a bytes --default-policy-b bytes
+python3 "$bench" default.csv --binary "$old" --compare "$new" --reverse \
+    --default-policy-a bytes --default-policy-b bytes
 python3 "$bench" bytes.csv --binary "$old" --compare "$new" --reverse \
-    --policy-b bytes
+    --default-policy-a bytes --policy-b bytes
 python3 "$bench" policy.csv --binary "$new" --reverse \
     --policy-a bytes --policy-b reject --cases return,ascii1,ascii32,utf1,utf32
 python3 "$bench" reject.csv --binary "$new" --reverse \
@@ -60,12 +66,24 @@ not the policies assigned to the logical arms. For `reject.csv`, read the
 absolute values, not the A/A change. The client consumes the 400 response
 body and reconnects if the server closes the connection. The CSV records
 mean body bytes per response and the number of closed connections per cell.
-Discard incomplete runs, including those aborted for missing the requested
-rate by more than 2%. Rerun with a fresh output name.
+Before starting the servers, the benchmark writes `<output>.series.json` with
+the required cases, directions, rates, blocks and row order. The summary
+rejects a new-format CSV if any warm-up or measured row is missing, repeated,
+reordered or unexpected. This includes a missing case, rate, block or reverse
+direction. A run aborted for missing the requested rate by more than 2% is
+therefore unusable. Rerun with a fresh output name.
+
+Historical CSVs without a series manifest remain readable and print an
+`UNVERIFIED historical CSV` warning. They cannot establish a release gate.
+Use `--require-complete` when reading a CSV for release evidence; it refuses
+historical files without the manifest.
 
 ## Measurement conditions
 
-The baseline uses GCC 16.2.1, PCRE2 10.49 and Go 1.27.5 on Linux x86_64.
+The baseline measurement environment uses GCC 16.2.1, PCRE2 10.49 and Go
+1.27.5 on Linux x86_64. The CSV records the compiler and PCRE2 versions from
+the measurement host. They are not build provenance for either binary; the
+binary SHA256 values identify the measured inputs.
 The two servers share logical CPU 2, one active at a time. The client uses
 CPUs 0 and 1. CPU affinity does not reserve cores or exclude SMT contention.
 There is one listener thread and no application. The client checks every
@@ -81,7 +99,8 @@ Each case and rate runs one discarded warm-up block and five measured
 blocks in order A B B A B A A B. A cell contains either 32,000 requests
 without a cap or 16,000 requests scheduled over one second. A paced cell
 more than 2% off target or a client timeout after 30 seconds stops the run.
-Discard incomplete runs. There are 576 cells per CSV including warm-up.
+There are 576 cells per direction including warm-up. A run with `--reverse`
+has 1,152 cells. The manifest-backed summary rejects an incomplete run.
 
 RPS and latency come from uncapped cells. Latency is client-observed
 request time, not server CPU or open-loop latency. Percentiles are means

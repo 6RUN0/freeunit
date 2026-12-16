@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +15,8 @@ from urllib.parse import quote
 
 ORDER = "ABBABAAB"
 BLOCKS = 5
+SERIES_VERSION = 1
+SERIES_FIELDS = ("direction", "case", "rate", "count", "block", "slot", "arm")
 T95 = {2: 12.706, 3: 4.303, 4: 3.182, 5: 2.776}
 CASES = {
     "return": ("/catalog/item42", 0),
@@ -65,17 +68,34 @@ def directions(reverse):
     return result
 
 
-def row_metadata(hashes, policies, cpus, pcre2, compiler):
+def resolve_policies(args):
+    """Return configured and effective policies after checking each arm."""
+    configured = {}
+    effective = {}
+    for arm in "AB":
+        suffix = arm.lower()
+        policy = getattr(args, f"policy_{suffix}")
+        default = getattr(args, f"default_policy_{suffix}")
+        if (policy is None) == (default is None):
+            raise ValueError(f"arm {arm}: select exactly one policy source")
+        configured[arm] = policy
+        effective[arm] = policy if policy is not None else default
+    return configured, effective
+
+
+def row_metadata(hashes, configured, effective, cpus, pcre2, compiler):
     """Return environment fields repeated in every raw result row."""
     return {
         "binary_a_sha256": hashes["A"],
         "binary_b_sha256": hashes["B"],
-        "policy_a": policies["A"] or "default",
-        "policy_b": policies["B"] or "default",
+        "configured_policy_a": configured["A"] or "absent",
+        "configured_policy_b": configured["B"] or "absent",
+        "effective_policy_a": effective["A"],
+        "effective_policy_b": effective["B"],
         "load_cpus": f"{cpus[0]},{cpus[1]}",
         "server_cpu": cpus[2],
-        "pcre2_version": pcre2,
-        "compiler_version": compiler,
+        "measurement_pcre2_version": pcre2,
+        "measurement_compiler_version": compiler,
     }
 
 
@@ -196,14 +216,24 @@ def parse_cases(value):
 
 
 def run_direction(
-    args, root, client, cpus, binaries, policies, hashes, direction, mapping
+    args,
+    root,
+    client,
+    cpus,
+    binaries,
+    configured,
+    effective,
+    hashes,
+    direction,
+    mapping,
 ):
     """Run one physical process ordering and append its cells."""
     load = ["taskset", "-c", f"{cpus[0]},{cpus[1]}", client]
     physical = {name: binaries[logical] for logical, name in mapping.items()}
     metadata = row_metadata(
         hashes,
-        policies,
+        configured,
+        effective,
         cpus,
         environment_version(["pcre2-config", "--version"]),
         environment_version(["cc", "--version"]),
@@ -219,14 +249,14 @@ def run_direction(
         for name in args.cases:
             path, rules = CASES[name]
             endpoints = {
-                arm: configure(physical_endpoints[mapping[arm]], rules, policies[arm])
+                arm: configure(physical_endpoints[mapping[arm]], rules, configured[arm])
                 for arm in "AB"
             }
             for rate in (0, args.rate):
                 count = args.count if not rate else args.rate_count
                 for block in range(args.blocks + 1):
                     for slot, arm in enumerate(args.order):
-                        status = expected_status(name, policies[arm])
+                        status = expected_status(name, effective[arm])
                         result = measure(
                             load, endpoints[arm], path, count, rate, status
                         )
@@ -258,9 +288,92 @@ def check_responses(cases, policy_a, policy_b):
             raise ValueError(f"{name}: compare only equal HTTP statuses")
 
 
+def series_path(output):
+    """Return the sidecar path that defines one complete benchmark series."""
+    return output.with_suffix(output.suffix + ".series.json")
+
+
+def build_series_manifest(cases, reverse, blocks, rate, count, rate_count):
+    """Describe every row a complete new-format run must produce."""
+    return {
+        "version": SERIES_VERSION,
+        "cases": list(cases),
+        "directions": [name for name, _ in directions(reverse)],
+        "rates": [0, rate],
+        "counts": {"0": count, str(rate): rate_count},
+        "blocks": blocks,
+        "warmup_blocks": 1,
+        "order": ORDER,
+    }
+
+
+def write_series_manifest(output, manifest):
+    """Write the expected series before starting any measurement."""
+    validate_manifest(manifest)
+    if output.exists():
+        raise FileExistsError(output)
+    path = series_path(output)
+    with path.open("x") as stream:
+        json.dump(manifest, stream, indent=2)
+        stream.write("\n")
+
+
+def expected_series_rows(manifest):
+    """Yield the exact identifying fields of a complete result series."""
+    rates = manifest["rates"]
+    counts = manifest["counts"]
+    for direction in manifest["directions"]:
+        for case in manifest["cases"]:
+            for rate in rates:
+                for block in range(manifest["blocks"] + manifest["warmup_blocks"]):
+                    for slot, arm in enumerate(manifest["order"]):
+                        yield (
+                            direction,
+                            case,
+                            str(rate),
+                            str(counts[str(rate)]),
+                            str(block),
+                            str(slot),
+                            arm,
+                        )
+
+
+def validate_manifest(manifest):
+    """Reject a sidecar that weakens the benchmark's fixed series contract."""
+    if manifest.get("version") != SERIES_VERSION:
+        raise ValueError("unsupported series manifest version")
+    if manifest.get("order") != ORDER:
+        raise ValueError(f"manifest order must be {ORDER}")
+    if manifest.get("directions") not in (["AB"], ["AB", "BA"]):
+        raise ValueError("manifest directions must be AB or AB and BA")
+    cases = manifest.get("cases", [])
+    if not cases or len(set(cases)) != len(cases) or set(cases) - CASES.keys():
+        raise ValueError("manifest requires distinct, known cases")
+    rates = manifest.get("rates", [])
+    if len(rates) != 2 or rates[0] != 0 or rates[1] <= 0:
+        raise ValueError("manifest requires saturation and a positive paced rate")
+    if manifest.get("warmup_blocks") != 1:
+        raise ValueError("manifest must contain one warm-up block")
+    if manifest.get("blocks") not in T95:
+        raise ValueError("manifest has an unsupported measured block count")
+
+
+def validate_series(rows, manifest):
+    """Reject any missing, repeated, reordered or unexpected result row."""
+    validate_manifest(manifest)
+    actual = [tuple(row.get(field, "") for field in SERIES_FIELDS) for row in rows]
+    expected = list(expected_series_rows(manifest))
+    if actual != expected:
+        raise ValueError(
+            f"incomplete series: expected {len(expected)} ordered rows, "
+            f"got {len(actual)}"
+        )
+
+
 def run(args):
     """Write paired raw cells; block zero is warm-up only."""
-    check_responses(args.cases, args.policy_a, args.policy_b)
+    configured, effective = resolve_policies(args)
+    check_responses(args.cases, effective["A"], effective["B"])
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) < 3:
         raise RuntimeError("need three available CPUs")
@@ -274,7 +387,15 @@ def run(args):
         arm: hashlib.sha256(binary.read_bytes()).hexdigest()
         for arm, binary in binaries.items()
     }
-    policies = {"A": args.policy_a, "B": args.policy_b}
+    manifest = build_series_manifest(
+        args.cases,
+        args.reverse,
+        args.blocks,
+        args.rate,
+        args.count,
+        args.rate_count,
+    )
+    write_series_manifest(args.output, manifest)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         client = root / "load"
@@ -287,14 +408,37 @@ def run(args):
             print(arm, hashes[arm], flush=True)
         for direction, mapping in directions(args.reverse):
             run_direction(
-                args, root, client, cpus, binaries, policies, hashes, direction, mapping
+                args,
+                root,
+                client,
+                cpus,
+                binaries,
+                configured,
+                effective,
+                hashes,
+                direction,
+                mapping,
             )
 
 
-def summarize(output):
+def summarize(output, require_complete=False):
     """Report mean paired changes and 95% half-widths in percentage points."""
     with output.open() as stream:
-        rows = list(csv.DictReader(stream))
+        reader = csv.DictReader(stream)
+        rows = list(reader)
+        fieldnames = reader.fieldnames or []
+    manifest_path = series_path(output)
+    if manifest_path.exists():
+        validate_series(rows, json.loads(manifest_path.read_text()))
+    elif "configured_policy_a" in fieldnames:
+        raise ValueError("new-format CSV requires its series manifest")
+    elif require_complete:
+        raise ValueError("release evidence requires a series manifest")
+    else:
+        print(
+            "UNVERIFIED historical CSV: completeness was not checked",
+            file=sys.stderr,
+        )
     names = dict.fromkeys(r["case"] for r in rows)
     directions_found = dict.fromkeys(r.get("direction") or "AB" for r in rows)
     for direction in directions_found:
@@ -307,6 +451,8 @@ def summarize(output):
                     and (r.get("direction") or "AB") == direction
                     and bool(int(r["rate"])) == paced
                 ]
+                if not cells:
+                    continue
                 metrics = (
                     ("cpu_us", "rss_kib")
                     if paced
@@ -333,7 +479,8 @@ def summarize(output):
                     )
 
 
-if __name__ == "__main__":
+def build_parser():
+    """Build the command-line parser used by the benchmark and its tests."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument(
@@ -342,6 +489,8 @@ if __name__ == "__main__":
     parser.add_argument("--compare", type=Path, help="unitd B; defaults to A")
     parser.add_argument("--policy-a", choices=("bytes", "reject"))
     parser.add_argument("--policy-b", choices=("bytes", "reject"))
+    parser.add_argument("--default-policy-a", choices=("bytes", "reject"))
+    parser.add_argument("--default-policy-b", choices=("bytes", "reject"))
     parser.add_argument(
         "--reverse", action="store_true", help="repeat with processes swapped"
     )
@@ -351,7 +500,16 @@ if __name__ == "__main__":
     parser.add_argument("--rate", type=int, default=16000)
     parser.add_argument("--rate-count", type=int, default=16000)
     parser.add_argument("--count", type=int, default=32000)
-    options = parser.parse_args()
+    parser.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="refuse historical CSVs without a complete-series manifest",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    options = build_parser().parse_args()
     if options.binary:
         run(options)
-    summarize(options.output)
+    summarize(options.output, options.require_complete or options.binary is not None)

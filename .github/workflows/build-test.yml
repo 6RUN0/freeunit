@@ -1258,6 +1258,8 @@ jobs:
             test/test_response_headers.py::test_response_headers_name_reserved_stored \
             test/test_response_headers.py::test_response_headers_name_reserved_stored_null \
             test/test_routing.py::test_routes_match_host_idn_stored \
+            test/test_routing_match_bypass.py::test_routes_regex_bytes_restart \
+            test/test_routing_match_bypass.py::test_routes_regex_reject_restart \
             test/test_tls.py::test_tls_certificate_update_restart
         if: ${{ !cancelled() && steps.metadata.outputs.module == 'python' }}
 

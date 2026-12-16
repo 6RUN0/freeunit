@@ -3,12 +3,23 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
 
     *) Feature: the "route_regex_invalid_utf8" HTTP setting selects what
        route regular expressions do when the value they inspect is not valid
-       UTF-8.  The default, "bytes", retries with a byte-mode twin of the
-       pattern or returns 500 if none exists.  "reject" returns status 400
-       instead.  It applies only to values inspected by route regular
-       expressions, not to the whole request.  A configuration that combines
-       "reject" with a byte-only route pattern is rejected.  "reject" also
-       requires PCRE2 with Unicode support.
+       UTF-8.  With PCRE2 and Unicode support, the default, "bytes", retries
+       a UTF-8 pattern in byte mode or returns 500 if it has no byte-mode
+       twin.  This can change which route matches.  "reject" stops route
+       selection and returns 400 instead.  It checks only values reached
+       by route regular expressions, not the whole request.  It requires
+       PCRE2 with Unicode support and UTF-compatible route patterns.
+
+       The next release is planned to default to "reject" on PCRE2 with
+       Unicode support.  Test "reject" on a copy of the configuration
+       before upgrading.  Replace byte-only route patterns or explicitly
+       set "route_regex_invalid_utf8" to "bytes" in this release.  After
+       a restart, verify the value with GET on
+       /config/settings/http/route_regex_invalid_utf8 and check the routes.
+       Otherwise a byte-only pattern can prevent the next release from
+       loading the entire configuration.  Before rolling back to a version
+       without this setting, delete the field and verify that GET returns
+       404.
 
     *) Change: with a PCRE2 library built with Unicode support, route
        regexes match in UTF-8 mode: "." and a character class match one
@@ -25,14 +36,10 @@ Changes with FreeUnit 1.38.0                                     09 Nov 2026
        letters, such as Cyrillic. With PCRE2 10.43 or later, in the headers
        at build time and in the library at run time, it keeps ASCII and
        non-ASCII apart; with an older PCRE2 "(?i)k" also matches U+212A and
-       "(?i)s" matches U+017F. A request value that is not valid UTF-8, such
-       as "/admin/%FF", matches a byte-mode twin of the pattern, as before,
-       so an invalid byte cannot make a pattern miss. A pattern that has no
-       byte-mode twin fails such a request with a 500 response, also when a
-       later route would match it: one that is valid only in UTF mode, such
-       as "\x{43f}", or one that starts with "(*UTF)". A pattern that UTF
-       mode does not accept matches bytes, and a notice is logged. PCRE 1
-       and PCRE2 without Unicode support still match bytes.
+       "(?i)s" matches U+017F. Patterns such as "\x{43f}" and those starting
+       with "(*UTF)" have no byte-mode twin.  With "bytes", a pattern that
+       compiles only in byte mode matches bytes and logs a notice at load
+       time.  PCRE 1 and PCRE2 without Unicode support match bytes.
 
     *) Feature: the source tarball and the Debian packages attached to a
        release have a build provenance attestation, which names the

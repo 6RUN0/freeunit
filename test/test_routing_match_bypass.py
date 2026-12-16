@@ -5,6 +5,7 @@ matching semantics. An XPASS requires reviewing the expectation.
 """
 
 import json
+import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 from conftest import unit_run, unit_stop
 from unit.applications.lang.python import ApplicationPython
+from unit.option import option
 from unit.status import Status
 
 prerequisites = {'modules': {'python': 'any'}}
@@ -63,20 +65,32 @@ def configure_policy_deny(match, policy, status=403):
     )
 
 
-def configure_policy_parent():
-    """Create the parent object before testing a scalar policy update."""
-    assert 'success' in client.conf({"http": {}}, 'settings')
+def assert_invalid_update(path, value, error_path, reason):
+    """A validation error must be HTTP 400, not a failed apply or a 404."""
+    args = client._get_args(f'/config/{path}', json.dumps(value))
+    response = client.put(**args)
+    assert response['status'] == 400
+    error = json.loads(response['body'])
+    assert error['location']['path'] == f'/{error_path}'
+    assert reason in error['detail']
+
+
+def assert_bytes_policy():
+    """Check that the policy is stored, not just inferred from the default."""
+    response = client.get(**client._get_args(f'/config/{INVALID_UTF8_POLICY_PATH}'))
+    assert response['status'] == 200
+    assert json.loads(response['body']) == 'bytes'
 
 
 def assert_reject_policy_requires_unicode_regex():
     """Require bytes compatibility and a precise unsupported-mode error."""
-    configure_policy_parent()
-    assert 'success' in client.conf('"bytes"', INVALID_UTF8_POLICY_PATH)
-
-    response = client.conf('"reject"', INVALID_UTF8_POLICY_PATH)
-    assert 'error' in response
-    assert 'requires PCRE2 with Unicode support' in response['detail']
-    assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'bytes'
+    configure_policy_deny({"uri": "/ok"}, 'bytes')
+    assert_invalid_update(
+        INVALID_UTF8_POLICY_PATH, 'reject', INVALID_UTF8_POLICY_PATH,
+        'requires PCRE2 with Unicode support',
+    )
+    assert_bytes_policy()
+    assert client.get(url='/ok')['status'] == 403
 
 
 @pytest.fixture
@@ -187,7 +201,12 @@ def test_routes_regex_twin_deny_query_other_argument(require_regex_utf):
 
 
 @pytest.mark.parametrize(
-    'policy, status', [(None, 200), ('bytes', 200), ('reject', 400)]
+    'policy, status',
+    [
+        pytest.param(None, 200),
+        pytest.param('bytes', 200),
+        pytest.param('reject', 400),
+    ],
 )
 def test_routes_regex_query_invalid_byte_policy(require_regex_utf, policy, status):
     match = {"query": "~(?i)админ"}
@@ -239,24 +258,37 @@ def test_routes_regex_utf_only_invalid_byte_reject(require_regex_utf):
 
 
 @pytest.mark.parametrize(
-    'match',
+    'match, field, headers',
     [
-        {"uri": r"~(?<=\C)a"},
-        {"headers": {"X-First": "~a", "X-Second": r"~(?<=\C)a"}},
+        ({"uri": r"~(?<=\C)a"}, 'uri', {}),
+        (
+            {"headers": {"X-First": "~a", "X-Second": r"~(?<=\C)a"}},
+            'headers/X-Second',
+            {'X-First': 'a', 'X-Second': 'ba'},
+        ),
     ],
 )
-def test_routes_regex_byte_only_policy_update(require_regex_utf, match):
+def test_routes_regex_byte_only_policy_update(
+    require_regex_utf, match, field, headers
+):
     """A byte-wide lookbehind cannot run in UTF mode."""
     configure_policy_deny(match, 'bytes')
-    response = client.conf('"reject"', INVALID_UTF8_POLICY_PATH)
-    assert 'UTF-8 route regular expression' in response['detail']
-    assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'bytes'
+    assert_invalid_update(
+        INVALID_UTF8_POLICY_PATH, 'reject', f'routes/0/match/{field}',
+        'UTF-8 route regular expression',
+    )
+    assert_bytes_policy()
+    request_headers = {'Host': 'localhost', 'Connection': 'close', **headers}
+    assert client.get(url='/a', headers=request_headers)['status'] == 403
 
 
 def test_routes_regex_byte_only_route_update(require_regex_utf):
     configure_policy_deny({"uri": "~^/ok$"}, 'reject')
-    response = client.conf({"uri": r"~(?<=\C)a"}, 'routes/0/match')
-    assert 'UTF-8 route regular expression' in response['detail']
+    assert_invalid_update(
+        'routes/0/match', {"uri": r"~(?<=\C)a"}, 'routes/0/match/uri',
+        'UTF-8 route regular expression',
+    )
+    assert client.conf_get(INVALID_UTF8_POLICY_PATH) == 'reject'
     assert client.get(url='/ok')['status'] == 403
 
 
@@ -354,11 +386,13 @@ def test_routes_regex_invalid_utf8_policy_changes_to_bytes(require_regex_utf):
 
 @pytest.mark.parametrize('policy', ['drop', True, 1, None])
 def test_routes_regex_invalid_utf8_policy_rejects_invalid_value(policy):
-    configure_policy_parent()
-    response = client.conf(json.dumps(policy), INVALID_UTF8_POLICY_PATH)
-
-    assert 'error' in response
-    assert response['location']['path'] == f'/{INVALID_UTF8_POLICY_PATH}'
+    configure_policy_deny({"uri": "/ok"}, 'bytes')
+    reason = '"bytes" or "reject"' if policy == 'drop' else 'must be a string'
+    assert_invalid_update(
+        INVALID_UTF8_POLICY_PATH, policy, INVALID_UTF8_POLICY_PATH, reason
+    )
+    assert_bytes_policy()
+    assert client.get(url='/ok')['status'] == 403
 
 
 def test_routes_regex_invalid_utf8_policy_failed_update_keeps_bytes(
@@ -413,6 +447,70 @@ def test_routes_regex_invalid_utf8_policy_updates_keepalive_request(
         read_timeout=5,
     )
     assert response['status'] == 400
+
+
+@pytest.mark.parametrize(
+    'pattern', [r'~(?<=\C)a', '~^/a.*$'], ids=['byte-only', 'utf-compatible']
+)
+def test_routes_regex_bytes_restart(require_regex_utf, requires_restart, pattern):
+    """The stored opt-out must survive restart with either kind of pattern."""
+    unit_stop()
+    with tempfile.TemporaryDirectory(prefix='unit-state-') as state:
+        try:
+            unit_run(state_dir=state)
+            configure_policy_deny({"uri": pattern}, 'bytes')
+            assert client.get(url='/a%FF')['status'] == 403
+            assert client.get(url='/b')['status'] == 200
+            unit_stop()
+
+            unit_run(state_dir=state)
+            assert_bytes_policy()
+            assert client.get(url='/a%FF')['status'] == 403
+            assert client.get(url='/b')['status'] == 200
+        finally:
+            unit_stop()
+
+
+def test_routes_regex_policy_round_trip(require_regex_utf, requires_restart):
+    """UNIT_PRE_POLICY_DIR points to a built tree predating the policy."""
+    previous = os.environ.get('UNIT_PRE_POLICY_DIR')
+    if not previous:
+        pytest.skip('requires UNIT_PRE_POLICY_DIR')
+
+    current = option.current_dir
+    previous = str(Path(previous).resolve())
+    assert previous != current
+    settings = {"http": {"route_regex_invalid_utf8": "bytes"}}
+    unit_stop()
+    with tempfile.TemporaryDirectory(prefix='unit-state-') as state:
+        try:
+            option.current_dir = previous
+            unit_run(state_dir=state)
+            assert_invalid_update(
+                'settings', settings, 'settings/http',
+                'Unknown parameter "route_regex_invalid_utf8"',
+            )
+            configure_deny({"uri": r"~(?<=\C)a"})
+            assert client.get(url='/a%FF')['status'] == 403
+            unit_stop()
+
+            option.current_dir = current
+            unit_run(state_dir=state)
+            assert client.get(url='/a%FF')['status'] == 403
+            assert 'success' in client.conf(settings, 'settings')
+            assert_bytes_policy()
+            args = client._get_args(f'/config/{INVALID_UTF8_POLICY_PATH}')
+            assert client.delete(**args)['status'] == 200
+            assert client.get(**args)['status'] == 404
+            unit_stop()
+
+            option.current_dir = previous
+            unit_run(state_dir=state)
+            assert client.get(url='/a%FF')['status'] == 403
+            assert client.get(url='/b')['status'] == 200
+        finally:
+            option.current_dir = current
+            unit_stop()
 
 
 def test_routes_regex_reject_restart(
