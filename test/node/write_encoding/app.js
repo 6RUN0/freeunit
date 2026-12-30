@@ -1,9 +1,12 @@
+
 require('http').createServer(function (req, res) {
-    var encoding = req.url.slice(1);
-    var body = encoding == 'hex' ? '414243' : 'café';
+    const encoding = req.headers['x-encoding'];
+    const strings = ['ab\u00e9', '\u00e9c'];
 
     res.writeHead(200, {
-        'Content-Type': 'text/plain',
-        'Content-Length': Buffer.byteLength(body, encoding)
-    }).end(body, encoding);
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': Buffer.byteLength(strings.join(''), encoding),
+    });
+    res.write(strings[0], encoding);
+    res.end(strings[1], encoding);
 }).listen(8080);
